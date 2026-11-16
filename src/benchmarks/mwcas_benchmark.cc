@@ -20,6 +20,12 @@ DEFINE_uint64(seed, 1234, "base random number generator seed, the thread index"
     "is added to this number to form the full seed");
 DEFINE_uint64(word_count, 4, "number of words in the multi-word compare and"
     " swap");
+DEFINE_uint64(private_words, 0, "how many of the word_count words are private\n"
+    "    words: thread-owned slots (one cache line each) that only the owner\n"
+    "    writes. 0 = original benchmark. Must be <= word_count.");
+DEFINE_bool(private_as_shared, false, "baseline for --private_words: update the\n"
+    "    very same thread-owned slots with the same values, but as ordinary\n"
+    "    (shared) PMwCAS words via AddEntry()");
 DEFINE_uint64(threads, 2, "number of threads to use for multi-threaded tests");
 DEFINE_uint64(seconds, 30, "default time to run a benchmark");
 DEFINE_uint64(metrics_dump_interval, 0, "if greater than 0, the benchmark "
@@ -50,6 +56,9 @@ void DumpArgs() {
   std::cout << "> Args shm_segment " << FLAGS_shm_segment.c_str() << std::endl;
   std::cout << "> Args threads " << FLAGS_threads << std::endl;
   std::cout << "> Args word_count " << FLAGS_word_count << std::endl;
+  std::cout << "> Args private_words " << FLAGS_private_words << std::endl;
+  std::cout << "> Args private_as_shared " << FLAGS_private_as_shared <<
+      std::endl;
   std::cout << "> Args array_size " << FLAGS_array_size << std::endl;
   std::cout << "> Args affinity " << FLAGS_affinity << std::endl;
   std::cout << "> Args desrciptor_pool_size " <<
@@ -73,7 +82,11 @@ void DumpArgs() {
 struct PMDKRootObj {
   DescriptorPool *desc_pool_{nullptr};
   CasPtr* test_array_{nullptr};
+  CasPtr* private_array_{nullptr};
 };
+
+/// Each private word lives in its own cache line to avoid false sharing.
+const size_t kPrivateStride = kCacheLineSize / sizeof(uint64_t);
 
 struct MwCas : public Benchmark {
   MwCas()
@@ -96,10 +109,15 @@ struct MwCas : public Benchmark {
 
     descriptor_pool_ = root_obj->desc_pool_;
     test_array_ = root_obj->test_array_;
+    Allocator::Get()->AllocateAligned((void **)&root_obj->private_array_,
+        PrivateArrayBytes(), kCacheLineSize);
+    private_array_ = root_obj->private_array_;
 #else
     Allocator::Get()->Allocate((void **)&descriptor_pool_, sizeof(DescriptorPool));
     // Allocate the thread array and initialize to consecutive even numbers
     Allocator::Get()->Allocate((void **)&test_array_, FLAGS_array_size * sizeof(CasPtr));
+    Allocator::Get()->AllocateAligned((void **)&private_array_,
+        PrivateArrayBytes(), kCacheLineSize);
 #endif
     new (descriptor_pool_) DescriptorPool(FLAGS_descriptor_pool_size, FLAGS_threads, true);
 
@@ -111,9 +129,36 @@ struct MwCas : public Benchmark {
     for(uint32_t i = 0; i < FLAGS_array_size; ++i) {
       test_array_[i] = uint64_t(i * 4);
     }
+
+    RAW_CHECK(FLAGS_private_words <= FLAGS_word_count,
+        "private_words must be <= word_count");
+    RAW_CHECK(FLAGS_private_words <= kPrivateWordsMax,
+        "private_words must be <= 16");
+    RAW_CHECK(FLAGS_threads <= kMaxNumThreads, "too many threads");
+    for(size_t i = 0; i < kMaxNumThreads * kPrivateWordsMax * kPrivateStride; ++i) {
+      private_array_[i] = uint64_t(0);
+    }
+    thread_success_.assign(kMaxNumThreads, 0);
+  }
+
+  static const size_t kPrivateWordsMax = 16;
+  static size_t PrivateArrayBytes() {
+    return kMaxNumThreads * kPrivateWordsMax * kPrivateStride * sizeof(CasPtr);
+  }
+  /// Private slot j of thread t
+  CasPtr* PrivateSlot(size_t t, size_t j) {
+    return private_array_ + (t * kPrivateWordsMax + j) * kPrivateStride;
   }
 
   void Teardown() {
+    // Every successful MwCAS adds one to each private slot of its thread, and a
+    // failed one must leave them alone.
+    for(size_t t = 0; t < FLAGS_threads; ++t) {
+      for(size_t j = 0; j < FLAGS_private_words; ++j) {
+        CHECK_EQ(thread_success_[t], (uint64_t)*PrivateSlot(t, j)) <<
+            "private word " << j << " of thread " << t;
+      }
+    }
     if(FLAGS_array_size > 100) {
       return;
     }
@@ -153,6 +198,8 @@ struct MwCas : public Benchmark {
   void Main(size_t thread_index) {
     CasPtr* address[10] = {0,0,0,0,0,0,0,0,0,0};
     CasPtr value[10] = {0,0,0,0,0,0,0,0,0,0};
+    const uint64_t kShared = FLAGS_word_count - FLAGS_private_words;
+    CasPtr* mine = PrivateSlot(thread_index, 0);
     RandomNumberGenerator rng(FLAGS_seed + thread_index, 0, FLAGS_array_size);
     auto s = MwCASMetrics::ThreadInitialize();
     RAW_CHECK(s.ok(), "Error initializing thread");
@@ -170,7 +217,7 @@ struct MwCas : public Benchmark {
       }
 
       // Pick a random word each time
-      for(uint32_t i = 0; i < FLAGS_word_count; ++i) {
+      for(uint32_t i = 0; i < kShared; ++i) {
       retry:
         uint64_t idx = rng.Generate(FLAGS_array_size);
         for(uint32_t j = 0; j < i; ++j) {
@@ -186,15 +233,27 @@ struct MwCas : public Benchmark {
 
       Descriptor* descriptor = descriptor_pool_->AllocateDescriptor();
       CHECK_NOTNULL(descriptor);
-      for(uint64_t i = 0; i < FLAGS_word_count; i++) {
+      for(uint64_t i = 0; i < kShared; i++) {
         descriptor->AddEntry((uint64_t*)(address[i]), uint64_t(value[i]),
-            uint64_t(value[FLAGS_word_count - 1 - i] + 4 * FLAGS_array_size));
+            uint64_t(value[kShared - 1 - i] + 4 * FLAGS_array_size));
+      }
+      // The thread-owned words: +1 each. Only the owner thread ever writes
+      // them, so the plain read is safe in both modes.
+      for(uint64_t j = 0; j < FLAGS_private_words; j++) {
+        uint64_t* addr = (uint64_t*)(mine + j * kPrivateStride);
+        uint64_t cur = *(volatile uint64_t*)addr;
+        if(FLAGS_private_as_shared) {
+          descriptor->AddEntry(addr, cur, cur + 1);
+        } else {
+          descriptor->AddPrivateEntry(addr, cur, cur + 1);
+        }
       }
       bool status = false;
       status = descriptor->MwCAS();
       n_success += (status == true);
     }
     descriptor_pool_->GetEpoch()->Unprotect();
+    thread_success_[thread_index] = n_success;
     auto n = total_success_.fetch_add(n_success, std::memory_order_seq_cst);
     LOG(INFO) << "Thread " << thread_index << " success updates: " <<
         n_success << " " << n;
@@ -255,6 +314,8 @@ struct MwCas : public Benchmark {
   }
 
   CasPtr* test_array_;
+  CasPtr* private_array_;
+  std::vector<uint64_t> thread_success_;
   unique_ptr_t<CasPtr> test_array_guard_;
   DescriptorPool* descriptor_pool_;
   uint64_t previous_dump_run_ticks_;
@@ -284,6 +345,18 @@ void RunBenchmark() {
   std::string benchmark_name{};
   std::stringstream benchmark_stream(FLAGS_benchmarks);
   DumpArgs();
+
+#if defined(PMEM) && !defined(PMDK)
+  // The emulated NVRAM flush is a no-op unless one of these is called (the
+  // doubly linked list benchmark does it, this one used to forget): without
+  // it --clflush / --write_delay_ns had no effect and persistence cost was not
+  // measured at all.
+  if(FLAGS_clflush) {
+    NVRAM::InitializeClflush();
+  } else {
+    NVRAM::InitializeSpin(FLAGS_write_delay_ns, FLAGS_emulate_write_bw);
+  }
+#endif
 
   while(std::getline(benchmark_stream, benchmark_name, ',')) {
     Status s{};

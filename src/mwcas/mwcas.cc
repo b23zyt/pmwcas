@@ -157,7 +157,8 @@ void DescriptorPool::Recovery(bool enable_stats) {
         in_progress_desc++;
         for (int w = 0; w < desc.count_; ++w) {
           auto &word = desc.words_[w];
-          if((uint64_t)word.address_ == Descriptor::kAllocNullAddress){
+          if((uint64_t)word.address_ == Descriptor::kAllocNullAddress ||
+            word.is_private_){
             continue;
           }
           uint64_t val = Descriptor::CleanPtr(*word.address_);
@@ -181,13 +182,42 @@ void DescriptorPool::Recovery(bool enable_stats) {
           }
         }
       } else {
-        RAW_CHECK(status == Descriptor::kStatusSucceeded, "invalid status");
+        // [private-word extension] DEVIATION from the original recovery:
+        // a committed descriptor is either Succeeded or PrivateDone.
+        RAW_CHECK(Descriptor::IsCommitted(status), "invalid status");
         in_progress_desc++;
+
+        // [private-word extension] Succeeded (and not PrivateDone) means the
+        // owner may have crashed before/while storing the private words: redo
+        // them from the persistent descriptor (idempotent). PrivateDone means
+        // they are durable already, so leave them alone: they may have been
+        // legitimately overwritten since. Private words are not examined as
+        // descriptor targets below, they hold plain user data.
+        if(status == Descriptor::kStatusSucceeded) {
+          bool redone = false;
+          for(int w = 0; w < desc.count_; ++w) {
+            auto &word = desc.words_[w];
+            if(!word.is_private_ ||
+               (uint64_t)word.address_ == Descriptor::kAllocNullAddress) {
+              continue;
+            }
+            *word.address_ = word.new_value_;
+            NVRAM::FlushNoDrain(sizeof(uint64_t), (void*)word.address_);
+            redone = true;
+            redo_words++;
+            LOG(INFO) << "Redid private word 0x" << std::hex
+                      << word.new_value_ << " at 0x" << word.address_;
+          }
+          if(redone) {
+            NVRAM::Drain();
+          }
+        }
 
         for (int w = 0; w < desc.count_; ++w) {
           auto &word = desc.words_[w];
 
-          if((uint64_t)word.address_ == Descriptor::kAllocNullAddress){
+          if((uint64_t)word.address_ == Descriptor::kAllocNullAddress ||
+            word.is_private_){
             continue;
           }
           uint64_t val = Descriptor::CleanPtr(*word.address_);
@@ -209,7 +239,8 @@ void DescriptorPool::Recovery(bool enable_stats) {
       }
 
       for (int w = 0; w < desc.count_; ++w) {
-       if((uint64_t)desc.words_[w].address_ == Descriptor::kAllocNullAddress){
+       if((uint64_t)desc.words_[w].address_ == Descriptor::kAllocNullAddress ||
+           desc.words_[w].is_private_){
          continue;
        }
        int64_t val = *desc.words_[w].address_;
@@ -307,6 +338,7 @@ Descriptor::Descriptor(DescriptorPartition* partition)
 void Descriptor::Initialize() {
   status_ = kStatusFinished;
   count_ = 0;
+  private_count_ = 0;
   next_ptr_ = nullptr;
 #ifndef NDEBUG
   memset(words_, 0, sizeof(WordDescriptor) * DESC_CAP);
@@ -329,6 +361,19 @@ uint32_t Descriptor::AddEntry(uint64_t* addr, uint64_t oldval, uint64_t newval,
   DCHECK(owner_partition_->garbage_list->GetEpoch()->IsProtected());
   DCHECK(IsCleanPtr(oldval));
   DCHECK(IsCleanPtr(newval) || newval == kNewValueReserved);
+  return AddEntryInternal(addr, oldval, newval, recycle_policy, false);
+}
+
+uint32_t Descriptor::AddPrivateEntry(uint64_t* addr, uint64_t oldval,
+      uint64_t newval, uint32_t recycle_policy) {
+  // [private-word extension] No IsCleanPtr checks: private words never carry
+  // descriptor pointers or flags, so all 64 bits belong to the application.
+  DCHECK(owner_partition_->garbage_list->GetEpoch()->IsProtected());
+  return AddEntryInternal(addr, oldval, newval, recycle_policy, true);
+}
+
+uint32_t Descriptor::AddEntryInternal(uint64_t* addr, uint64_t oldval,
+      uint64_t newval, uint32_t recycle_policy, bool is_private) {
   int insertpos = GetInsertPosition(addr);
   RAW_CHECK(insertpos >= 0, "invalid insert position");
   words_[insertpos].address_ = addr;
@@ -336,6 +381,10 @@ uint32_t Descriptor::AddEntry(uint64_t* addr, uint64_t oldval, uint64_t newval,
   words_[insertpos].new_value_ = newval;
   words_[insertpos].status_address_ = &status_;
   words_[insertpos].recycle_policy_ = recycle_policy;
+  words_[insertpos].is_private_ = is_private ? 1 : 0;
+  if(is_private) {
+    ++private_count_;
+  }
   ++count_;
   return insertpos;
 }
@@ -353,6 +402,7 @@ uint32_t Descriptor::AllocateAndAddEntry(uint64_t* addr, uint64_t oldval,
   RAW_CHECK(words_[insertpos].new_value_, "allocation failed");
   words_[insertpos].status_address_ = &status_;
   words_[insertpos].recycle_policy_ = recycle_policy;
+  words_[insertpos].is_private_ = 0;
   ++count_;
   return insertpos;
 }
@@ -462,6 +512,10 @@ retry:
   if(_XBEGIN_STARTED == _xbegin()) {
     for(uint32_t i = 0; i < count_; ++i) {
       WordDescriptor* wd = &words_[i];
+      // [private-word extension] private words are not installed
+      if(wd->is_private_) {
+        continue;
+      }
       if(*wd->address_ != wd->old_value_) {
         _xabort(0);
       }
@@ -478,14 +532,14 @@ retry:
 #endif
 
 #ifndef PMEM
-bool Descriptor::VolatileMwCAS(uint32_t calldepth) {
+bool Descriptor::VolatileMwCAS(bool is_owner) {
   DCHECK(owner_partition_->garbage_list->GetEpoch()->IsProtected());
 
   if(status_ != kStatusUndecided) {
-    if(calldepth > 0) {
+    if(!is_owner) {
       // Short circuit and return if the operation has already concluded.
       MwCASMetrics::AddBailedHelp();
-      return status_ == kStatusSucceeded;
+      return IsCommitted(status_);
     } else {
       return Cleanup();
     }
@@ -498,7 +552,7 @@ bool Descriptor::VolatileMwCAS(uint32_t calldepth) {
   // CondCAS
 #ifdef RTM
   // If this operation is helping along, go to phase 2 directly
-  if(calldepth == 0 && !RTMInstallDescriptors()) {
+  if(is_owner && !RTMInstallDescriptors()) {
     my_status = kStatusFailed;
   }
 #else
@@ -506,6 +560,10 @@ bool Descriptor::VolatileMwCAS(uint32_t calldepth) {
   for(uint32_t i = 0; i < count_ && my_status == kStatusSucceeded; i++) {
     WordDescriptor* wd = &words_[i];
     if((uint64_t)wd->address_ == Descriptor::kAllocNullAddress){
+      continue;
+    }
+    // [private-word extension] Private words take no part in phase 1.
+    if(wd->is_private_) {
       continue;
     }
 retry_entry:
@@ -522,7 +580,7 @@ retry_entry:
       // Clashed with another MWCAS; help complete the other MWCAS if it is
       // still being worked on.
       Descriptor* otherMWCAS = (Descriptor*)CleanPtr(rval);
-      otherMWCAS->VolatileMwCAS(calldepth + 1);
+      otherMWCAS->VolatileMwCAS(false);
       MwCASMetrics::AddHelpAttempt();
       goto retry_entry;
     } else {
@@ -534,17 +592,35 @@ retry_entry:
 
   CompareExchange32(&status_, my_status, kStatusUndecided);
 
-  bool succeeded = (status_ == kStatusSucceeded);
+  bool succeeded = IsCommitted(status_);
+
+  // [private-word extension] Only the owner stores the private words, and only
+  // once the operation is known to have succeeded. There is no persistence in
+  // the volatile build, hence no PrivateDone status. The plain stores are
+  // ordered before the final-value CASes below (CAS is a full barrier).
+  if(succeeded && is_owner && private_count_ > 0) {
+    for(uint32_t i = 0; i < count_; i++) {
+      WordDescriptor* wd = &words_[i];
+      if(wd->is_private_ &&
+         (uint64_t)wd->address_ != Descriptor::kAllocNullAddress) {
+        *(volatile uint64_t*)wd->address_ = wd->new_value_;
+      }
+    }
+  }
+
   for(int i = 0; i < count_; i++) {
     WordDescriptor* wd = &words_[i];
     if((uint64_t)wd->address_ == Descriptor::kAllocNullAddress){
+      continue;
+    }
+    if(wd->is_private_) {
       continue;
     }
     CompareExchange64(wd->address_,
         succeeded ? wd->new_value_ : wd->old_value_, descptr);
   }
 
-  if(calldepth == 0) {
+  if(is_owner) {
     return Cleanup();
   } else {
     return succeeded;
@@ -558,7 +634,7 @@ bool Descriptor::VolatileMwCASWithFailure(uint32_t calldepth,
   if(status_ != kStatusUndecided) {
     if(calldepth > 0) {
       MwCASMetrics::AddBailedHelp();
-      return status_ == kStatusSucceeded;
+      return IsCommitted(status_);
     } else {
       return Cleanup();
     }
@@ -581,6 +657,9 @@ bool Descriptor::VolatileMwCASWithFailure(uint32_t calldepth,
     if((uint64_t)wd->address_ == Descriptor::kAllocNullAddress){
       continue;
     }
+    if(wd->is_private_) {
+      continue;
+    }
 retry_entry:
     auto rval = CondCAS(i);
 
@@ -595,7 +674,7 @@ retry_entry:
       // Clashed with another MWCAS; help complete the other MWCAS if it is
       // still being worked on
       Descriptor* otherMWCAS = (Descriptor*)CleanPtr(rval);
-      otherMWCAS->VolatileMwCAS(calldepth + 1);
+      otherMWCAS->VolatileMwCAS(false);
       MwCASMetrics::AddHelpAttempt();
       goto retry_entry;
     } else {
@@ -624,11 +703,49 @@ retry_entry:
 #endif
 
 #ifdef PMEM
-bool Descriptor::PersistentMwCAS(uint32_t calldepth) {
+void Descriptor::PersistStatusAndClearDirty() {
+  // [private-word extension] DEVIATION from the original code, which did
+  // "PersistStatus(); status_ &= ~kStatusDirtyFlag;". That plain read-modify-
+  // write can overwrite the owner's Succeeded -> PrivateDone transition (which
+  // sets the dirty bit again), so clear the bit with a CAS and retry if the
+  // status changed under us.
+  while(true) {
+    uint32_t s = *(volatile uint32_t*)&status_;
+    if(!(s & kStatusDirtyFlag)) {
+      return;
+    }
+    PersistStatus();
+    if(CompareExchange32(&status_, s & ~kStatusDirtyFlag, s) == s) {
+      return;
+    }
+  }
+}
+
+void Descriptor::WriteAndPersistPrivateWords() {
+  bool any = false;
+  for(uint32_t i = 0; i < count_; ++i) {
+    WordDescriptor* wd = &words_[i];
+    if(!wd->is_private_ ||
+       (uint64_t)wd->address_ == Descriptor::kAllocNullAddress) {
+      continue;
+    }
+    // Plain store + write back, no dirty bit and no CAS: nobody else touches
+    // this word, and recovery redoes it unless the status is PrivateDone.
+    *(volatile uint64_t*)wd->address_ = wd->new_value_;
+    NVRAM::FlushNoDrain(sizeof(uint64_t), (const void*)wd->address_);
+    any = true;
+  }
+  if(any) {
+    // The private words must be durable before PrivateDone can become durable.
+    NVRAM::Drain();
+  }
+}
+
+bool Descriptor::PersistentMwCAS(bool is_owner) {
   DCHECK(owner_partition_->garbage_list->GetEpoch()->IsProtected());
 
   // Not visible to anyone else, persist before making the descriptor visible
-  if(calldepth == 0) {
+  if(is_owner) {
     RAW_CHECK(status_ == kStatusUndecided, "invalid status");
     NVRAM::Flush(sizeof(Descriptor), this);
   }
@@ -640,10 +757,10 @@ bool Descriptor::PersistentMwCAS(uint32_t calldepth) {
     status &= ~kStatusDirtyFlag;
   }
   if(status != kStatusUndecided) {
-    if(calldepth > 0) {
+    if(!is_owner) {
       // Operation has already concluded, return.
       MwCASMetrics::AddBailedHelp();
-      return status == kStatusSucceeded;
+      return IsCommitted(status);
     } else {
       return Cleanup();
     }
@@ -654,7 +771,7 @@ bool Descriptor::PersistentMwCAS(uint32_t calldepth) {
 
 #ifdef RTM
   // Go to phase 2 directly if helping along.
-  if(calldepth > 0 && !RTMInstallDescriptors(kDirtyFlag)) {
+  if(!is_owner && !RTMInstallDescriptors(kDirtyFlag)) {
     my_status = kStatusFailed;
   }
 #else
@@ -666,6 +783,11 @@ bool Descriptor::PersistentMwCAS(uint32_t calldepth) {
   for(uint32_t i = 0; i < count_ && my_status == kStatusSucceeded; ++i) {
     WordDescriptor* wd = &words_[i];
     if((uint64_t)wd->address_ == Descriptor::kAllocNullAddress){
+      continue;
+    }
+    // [private-word extension] Phase 1 installs descriptors on shared words
+    // only.
+    if(wd->is_private_) {
       continue;
     }
 retry_entry:
@@ -693,7 +815,7 @@ retry_entry:
       // Clashed with another MWCAS; help complete the other MWCAS if it is
       // still in flight.
       Descriptor* otherMWCAS = (Descriptor*)CleanPtr(rval);
-      otherMWCAS->PersistentMwCAS(calldepth + 1);
+      otherMWCAS->PersistentMwCAS(false);
       MwCASMetrics::AddHelpAttempt();
       goto retry_entry;
     } else {
@@ -711,6 +833,10 @@ retry_entry:
       if((uint64_t)wd->address_ == Descriptor::kAllocNullAddress){
         continue;
       }
+      // [private-word extension] shared words only
+      if(wd->is_private_) {
+        continue;
+      }
       uint64_t val = *wd->address_;
       if(val == descptr) {
         wd->PersistAddress();
@@ -724,16 +850,38 @@ retry_entry:
 
   // Now the MwCAS is concluded - status is either succeeded or failed, and
   // no observers will try to help finish it, so do a blind flush and reset
-  // the dirty bit.
+  // the dirty bit. [private-word extension] The reset is now a CAS loop, see
+  // PersistStatusAndClearDirty().
   RAW_CHECK((status_ & ~kStatusDirtyFlag) != kStatusUndecided, "invalid status");
-  PersistStatus();
-  status_ &= ~kStatusDirtyFlag;
+  PersistStatusAndClearDirty();
   // No need to flush again, recovery does not care about the dirty bit
 
-  bool succeeded = (status_ == kStatusSucceeded);
+  // [private-word extension] DEVIATION: mask the dirty bit and use
+  // IsCommitted(). The original code compared status_ with kStatusSucceeded
+  // directly, which was valid because the status was always clean here; with
+  // the owner's Succeeded -> PrivateDone transition a helper can observe
+  // PrivateDone (possibly with the dirty bit set).
+  bool succeeded = IsCommitted(status_);
+
+  // [private-word extension] The owner stores the private words only after the
+  // outcome is Succeeded and durable, then records that fact as PrivateDone so
+  // recovery does not redo (and thereby clobber) them. Skipped when there are
+  // no private words: recovery has nothing to redo, so the extra CAS and flush
+  // would only slow down ordinary descriptors (own optimisation).
+  if(succeeded && is_owner && private_count_ > 0) {
+    WriteAndPersistPrivateWords();
+    CompareExchange32(&status_, kStatusPrivateDone | kStatusDirtyFlag,
+                      kStatusSucceeded);
+    PersistStatusAndClearDirty();
+  }
+
   for(uint32_t i = 0; i < count_; i++) {
     WordDescriptor* wd = &words_[i];
     if((uint64_t)wd->address_ == Descriptor::kAllocNullAddress){
+      continue;
+    }
+    // [private-word extension] nothing to finalize on private words
+    if(wd->is_private_) {
       continue;
     }
     uint64_t val = succeeded ? wd->new_value_ : wd->old_value_;
@@ -748,7 +896,7 @@ retry_entry:
     CompareExchange64(wd->address_, val & ~kDirtyFlag, val);
   }
 
-  if(calldepth == 0) {
+  if(is_owner) {
     return Cleanup();
   } else {
     return succeeded;
@@ -756,7 +904,7 @@ retry_entry:
 }
 
 bool Descriptor::PersistentMwCASWithFailure(uint32_t calldepth,
-    bool complete_descriptor_install) {
+    bool complete_descriptor_install, uint32_t private_stage) {
   DCHECK(owner_partition_->garbage_list->GetEpoch()->IsProtected());
 
   // Not visible to anyone else, persist before making the descriptor visible
@@ -774,7 +922,7 @@ bool Descriptor::PersistentMwCASWithFailure(uint32_t calldepth,
   if(status != kStatusUndecided) {
     if(calldepth > 0) {
       MwCASMetrics::AddBailedHelp();
-      return status == kStatusSucceeded;
+      return IsCommitted(status);
     } else {
       return Cleanup();
     }
@@ -791,6 +939,10 @@ bool Descriptor::PersistentMwCASWithFailure(uint32_t calldepth,
 
   for(uint32_t i = 0; i < count_ && my_status == kStatusSucceeded; ++i) {
     WordDescriptor* wd = &words_[i];
+    // [private-word extension] shared words only
+    if(wd->is_private_) {
+      continue;
+    }
 retry_entry:
     auto rval = CondCAS(i, kDirtyFlag);
 
@@ -815,7 +967,7 @@ retry_entry:
       // Clashed with another MWCAS; help complete the other MWCAS if it is
       // still being worked on.
       Descriptor* otherMWCAS = (Descriptor*)CleanPtr(rval);
-      otherMWCAS->PersistentMwCAS(calldepth + 1);
+      otherMWCAS->PersistentMwCAS(false);
       MwCASMetrics::AddHelpAttempt();
       goto retry_entry;
     } else {
@@ -830,6 +982,9 @@ retry_entry:
   if(my_status == kStatusSucceeded) {
     for (uint32_t i = 0; i < count_; ++i) {
       WordDescriptor* wd = &words_[i];
+      if(wd->is_private_) {
+        continue;
+      }
       uint64_t val = *wd->address_;
       if(val == descptr) {
         wd->PersistAddress();
@@ -851,8 +1006,19 @@ retry_entry:
   CompareExchange32(&status_, my_status | kStatusDirtyFlag, kStatusUndecided);
 
   RAW_CHECK((status_ & ~kStatusDirtyFlag) != kStatusUndecided, "invalid status");
-  PersistStatus();
-  status_ &= ~kStatusDirtyFlag;
+  PersistStatusAndClearDirty();
+
+  // [private-word extension] failure injection for the private-word recovery
+  // paths: crash after the private words were stored (stage >= 1), and after
+  // the PrivateDone transition (stage >= 2).
+  if(my_status == kStatusSucceeded && private_count_ > 0 && private_stage >= 1) {
+    WriteAndPersistPrivateWords();
+    if(private_stage >= 2) {
+      CompareExchange32(&status_, kStatusPrivateDone | kStatusDirtyFlag,
+                        kStatusSucceeded);
+      PersistStatusAndClearDirty();
+    }
+  }
 
   // Always return false, since this function is used to test failure paths.
   return false;
@@ -863,10 +1029,11 @@ bool Descriptor::Cleanup() {
   // Remeber outcome so we can return it.
   // We are sure here Status doesn't have dirty flag set
   RAW_CHECK((status_ & kStatusDirtyFlag) == 0, "invalid status");
-  RAW_CHECK(status_ == kStatusFailed || status_ == kStatusSucceeded,
+  // [private-word extension] a committed operation can also be PrivateDone
+  RAW_CHECK(status_ == kStatusFailed || IsCommitted(status_),
       "invalid status");
 
-  bool success = (status_ == kStatusSucceeded);
+  bool success = IsCommitted(status_);
 
   if(success) {
     MwCASMetrics::AddSucceededUpdate();
@@ -913,7 +1080,7 @@ void Descriptor::DeallocateMemory() {
       case kRecycleOnRecovery:
         break;
       case kRecycleAlways:
-        if(status == kStatusSucceeded) {
+        if(IsCommitted(status)) {
           if(word.old_value_ != kNewValueReserved) {
             free_callback_(nullptr, (void*)word.old_value_);
           }
@@ -926,14 +1093,14 @@ void Descriptor::DeallocateMemory() {
         }
         break;
       case kRecycleOldOnSuccess:
-        if(status == kStatusSucceeded) {
+        if(IsCommitted(status)) {
           if(word.old_value_ != kNewValueReserved) {
             free_callback_(nullptr, (void*)word.old_value_);
           }
         }
         break;
       case kRecycleNewOnFailure:
-        if(status != kStatusSucceeded) {
+        if(!IsCommitted(status)) {
           if(word.new_value_ != kNewValueReserved) {
             free_callback_(nullptr, (void*)word.new_value_);
           }

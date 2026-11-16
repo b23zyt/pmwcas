@@ -160,6 +160,14 @@ public:
     /// lpid and other memory page pointers along the way.
     uint32_t recycle_policy_;
 
+    /// [private-word extension] Non-zero if this is a private word: it is owned
+    /// by the thread that runs the MwCAS, nobody else reads or CASes it through
+    /// the library while the operation is in flight. A private word is never
+    /// compared against old_value_ and never gets a descriptor pointer
+    /// installed on it; the owner stores new_value_ directly after the
+    /// operation has succeeded. See AddPrivateEntry().
+    uint32_t is_private_;
+
     /// Returns the parent descriptor for this particular word
     inline Descriptor* GetDescriptor() {
       return (Descriptor*)((uint64_t)status_address_ -
@@ -169,7 +177,9 @@ public:
 #ifdef PMEM
     /// Persist the content of address_
     inline void PersistAddress() {
-      NVRAM::Flush(sizeof(uint64_t*), (void*)&address_);
+      // FIX (pre-existing bug): this used to flush &address_, i.e. the pointer
+      // member inside the descriptor, not the target word it points to.
+      NVRAM::Flush(sizeof(uint64_t), (void*)address_);
     }
 #endif
 
@@ -188,9 +198,9 @@ public:
       "status of descriptor is not kStatusFinished");
     status_ = kStatusUndecided;
 #ifdef PMEM
-    return PersistentMwCAS(0);
+    return PersistentMwCAS(true);
 #else
-    return VolatileMwCAS(0);
+    return VolatileMwCAS(true);
 #endif
   }
 
@@ -215,6 +225,21 @@ public:
   uint32_t AddEntry(uint64_t* addr, uint64_t oldval, uint64_t newval,
                     uint32_t recycle_policy = kRecycleNever);
 
+  /// [private-word extension] Adds a *private* word: a word that only the
+  /// calling thread (the owner of this descriptor) ever writes, and that no
+  /// other thread reads through the PMwCAS read path while the operation runs
+  /// (e.g. a per-thread log tail or per-thread counter). Compared to AddEntry:
+  ///  - [oldval] is NOT compared (no CAS), it is only used by the recycle policy;
+  ///  - no descriptor/RDCSS pointer is installed on the word, so no dirty flag,
+  ///    no helping and no per-word flush+CAS in the final phase;
+  ///  - [newval] may use all 64 bits (the 3 MSBs are not reserved);
+  ///  - the owner stores [newval] only after the operation has Succeeded. If the
+  ///    operation Fails the word is never touched. After a crash the word is
+  ///    redone from the persistent descriptor unless the status is PrivateDone.
+  /// Read private words directly (plain load), not through MwcTargetField.
+  uint32_t AddPrivateEntry(uint64_t* addr, uint64_t oldval, uint64_t newval,
+                           uint32_t recycle_policy = kRecycleNever);
+
   /// Allocate [size] bytes of memory and store the address in [newval]. Assume
   /// the allocator features an interface similar to posix_memalign's which
   /// accepts a reference to the location that will store the address of
@@ -237,6 +262,12 @@ private:
 #if defined(GOOGLE_FRAMEWORK) && defined(APPS)
   /// Allow tests to access privates for failure injection purposes.
   FRIEND_TEST(PMwCASTest, SingleThreadedRecovery);
+  FRIEND_TEST(PrivateWordTest, RecoveryUndecided);
+  FRIEND_TEST(PrivateWordTest, RecoverySucceededRedoesPrivate);
+  FRIEND_TEST(PrivateWordTest, RecoveryPrivateWrittenNotDone);
+  FRIEND_TEST(PrivateWordTest, RecoveryPrivateDoneNoRedo);
+  FRIEND_TEST(PrivateWordTest, RecoveryFailedLeavesPrivate);
+  FRIEND_TEST(PrivateWordPmdkTest, CrashWriter);
 #endif
 
   friend class DescriptorPool;
@@ -255,14 +286,22 @@ private:
   /// A version of the MwCAS function that will fail/abort during execution.
   /// This is a private function that should only be used for testing failure
   /// modes and recovery.
+  /// [private-word extension] [private_stage] (persistent build only, needs
+  /// complete_descriptor_install): 0 = stop right after the status became
+  /// Succeeded/Failed; 1 = additionally store+flush the private words, but do
+  /// not move to PrivateDone; 2 = additionally move to PrivateDone. Shared
+  /// words are never finalized, so recovery has to roll them forward/back.
   bool MwCASWithFailure(uint32_t calldepth = 0,
-      bool complete_descriptor_install = false) {
+      bool complete_descriptor_install = false,
+      uint32_t private_stage = 0) {
     RAW_CHECK(status_ == kStatusFinished,
         "status of descriptor is not kStatusFinished");
     status_ = kStatusUndecided;
 #ifdef PMEM
-    return PersistentMwCASWithFailure(calldepth, complete_descriptor_install);
+    return PersistentMwCASWithFailure(calldepth, complete_descriptor_install,
+                                      private_stage);
 #else
+    MARK_UNREFERENCED(private_stage);
     return VolatileMwCASWithFailure(calldepth, complete_descriptor_install);
 #endif
   }
@@ -274,9 +313,15 @@ private:
   /// Retrieve the index position in the descriptor of the given address.
   int GetInsertPosition(uint64_t* addr);
 
+  /// Common part of AddEntry and AddPrivateEntry.
+  uint32_t AddEntryInternal(uint64_t* addr, uint64_t oldval, uint64_t newval,
+                            uint32_t recycle_policy, bool is_private);
+
 #ifndef PMEM
-  /// Execute the multi-word compare and swap operation.
-  bool VolatileMwCAS(uint32_t calldepth = 0);
+  /// Execute the multi-word compare and swap operation. [is_owner] is true for
+  /// the thread that called MwCAS() (the former calldepth == 0), false for
+  /// helpers (the former calldepth > 0).
+  bool VolatileMwCAS(bool is_owner = true);
 
   /// Volatile version of the multi-word CAS with failure injection.
   bool VolatileMwCASWithFailure(uint32_t calldepth = 0,
@@ -285,14 +330,23 @@ private:
 
 #ifdef PMEM
   /// Execute the multi-word compare and swap operation on persistent memory.
-  bool PersistentMwCAS(uint32_t calldepth = 0);
+  bool PersistentMwCAS(bool is_owner = true);
 
   /// Persistent version of the multi-word CAS with failure injection.
   bool PersistentMwCASWithFailure(uint32_t calldepth = 0,
-    bool complete_descriptor_install = false);
+    bool complete_descriptor_install = false, uint32_t private_stage = 0);
 
   /// Flush only the Status field to persistent memory.
   inline void PersistStatus() { NVRAM::Flush(sizeof(status_), &status_); }
+
+  /// [private-word extension] Persist the status and clear its dirty bit. The
+  /// clear must be a CAS: the owner may concurrently move Succeeded ->
+  /// PrivateDone (setting the dirty bit again), a plain &= would lose that.
+  void PersistStatusAndClearDirty();
+
+  /// [private-word extension] Owner only: store new_value_ into every private
+  /// word and make them durable (CLWB each, one SFENCE for all).
+  void WriteAndPersistPrivateWords();
 
   // Read and persist the status field (if its dirty bit is set).
   // The caller must ensure that the descriptor is already persistent.
@@ -360,18 +414,29 @@ private:
   static void FreeDescriptor(void* context, void* desc);
 
   /// Descriptor states. Valid transitions are as follows:
-  /// kStatusUndecided->kStatusSucceeded->kStatusFinished->kStatusUndecided
+  /// kStatusUndecided->kStatusSucceeded->kStatusPrivateDone->kStatusFinished
   ///               \-->kStatusFailed-->kStatusFinished->kStatusUndecided
-  static const uint32_t kStatusInvalid   = 0U;
-  static const uint32_t kStatusFinished  = 1U;
-  static const uint32_t kStatusSucceeded = 2U;
-  static const uint32_t kStatusFailed    = 3U;
-  static const uint32_t kStatusUndecided = 4U;
+  /// (kStatusFinished->kStatusUndecided on reuse.) kStatusPrivateDone is only
+  /// entered by the owner, and only if the descriptor has private words; it
+  /// means the private words are durable (see AddPrivateEntry).
+  static const uint32_t kStatusInvalid     = 0U;
+  static const uint32_t kStatusFinished    = 1U;
+  static const uint32_t kStatusSucceeded   = 2U;
+  static const uint32_t kStatusFailed      = 3U;
+  static const uint32_t kStatusUndecided   = 4U;
+  static const uint32_t kStatusPrivateDone = 5U;
+
+  /// The operation is committed (shared words must roll forward).
+  inline static bool IsCommitted(uint32_t status) {
+    status &= ~kStatusDirtyFlag;
+    return status == kStatusSucceeded || status == kStatusPrivateDone;
+  }
 
   inline void assert_valid_status() {
     auto s = status_ & ~kStatusDirtyFlag;
     RAW_CHECK(s == kStatusFinished || s == kStatusFailed ||
-              s == kStatusSucceeded || s == kStatusUndecided, "invalid status");
+              s == kStatusSucceeded || s == kStatusUndecided ||
+              s == kStatusPrivateDone, "invalid status");
   }
 
   /// Free list pointer for managing free pre-allocated descriptor pools
@@ -386,6 +451,9 @@ private:
 
   /// Count of actual descriptors held in #WordDesc
   uint32_t count_;
+
+  /// [private-word extension] How many of the words are private.
+  uint32_t private_count_;
 
 
   /// A callback for freeing the words listed in [words_] when recycling the
@@ -617,7 +685,7 @@ private:
       // While the address contains a descriptor, help along completing the CAS
       Descriptor* desc = (Descriptor*)Descriptor::CleanPtr(val);
       RAW_CHECK(desc, "invalid descriptor pointer");
-      desc->VolatileMwCAS(1);
+      desc->VolatileMwCAS(false);
       goto retry;
     }
 
@@ -650,7 +718,7 @@ private:
       // While the address contains a descriptor, help along completing the CAS
       Descriptor* desc = (Descriptor*)Descriptor::CleanPtr(val);
       RAW_CHECK(desc, "invalid descriptor pointer");
-      desc->VolatileMwCAS(1);
+      desc->VolatileMwCAS(false);
       goto retry;
     }
     return val;
@@ -695,7 +763,7 @@ retry:
       // While the address contains a descriptor, help along completing the CAS
       Descriptor* desc = (Descriptor*)Descriptor::CleanPtr(val);
       RAW_CHECK(desc, "invalid descriptor pointer");
-      desc->PersistentMwCAS(1);
+      desc->PersistentMwCAS(false);
       goto retry;
     }
     RAW_CHECK(IsCleanPtr(val), "dirty flag set on return value");
@@ -737,7 +805,7 @@ retry:
       // While the address contains a descriptor, help along completing the CAS
       Descriptor* desc = (Descriptor*)Descriptor::CleanPtr(val);
       RAW_CHECK(desc, "invalid descriptor pointer");
-      desc->PersistentMwCAS(1);
+      desc->PersistentMwCAS(false);
       goto retry;
     }
     RAW_CHECK(IsCleanPtr(val), "dirty flag set on return value");
