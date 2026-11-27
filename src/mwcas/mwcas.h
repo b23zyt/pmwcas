@@ -177,9 +177,7 @@ public:
 #ifdef PMEM
     /// Persist the content of address_
     inline void PersistAddress() {
-      // FIX (pre-existing bug): this used to flush &address_, i.e. the pointer
-      // member inside the descriptor, not the target word it points to.
-      NVRAM::Flush(sizeof(uint64_t), (void*)address_);
+      NVRAM::Flush(sizeof(uint64_t*), (void*)&address_);
     }
 #endif
 
