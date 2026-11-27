@@ -71,9 +71,9 @@ struct NVRAM {
 #else
     if(use_clflush) {
       RAW_CHECK(data, "null data");
-      uint64_t ncachelines = (bytes + kCacheLineSize - 1) / kCacheLineSize;
-      for(uint64_t i = 0; i < ncachelines; ++i) {
-        _mm_clflush(&((char*)data)[i * ncachelines]);
+      uintptr_t start = (uintptr_t)data & ~(uintptr_t)(kCacheLineSize - 1);
+      for(uintptr_t a = start; a < (uintptr_t)data + bytes; a += kCacheLineSize) {
+        _mm_clflush((const void*)a);
       }
     }
 #endif
